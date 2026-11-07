@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+.venv/
+jw_data/
+*.parquet
+*.mp3
+*.wav
+.env
+build/
+*.egg-info/

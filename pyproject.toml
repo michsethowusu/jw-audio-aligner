@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "jw-audio-aligner"
+version = "0.1.0"
+description = "Turn JW.org narrated audio and its published text into aligned speech-text clips for ASR/TTS"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+dependencies = [
+  "torch>=2.4",
+  "torchaudio>=2.4,<2.9",   # torchaudio.functional.forced_align (removed in 2.9)
+  "transformers>=4.40",
+  "huggingface_hub>=0.23",
+  "numpy",
+  "pandas",
+  "pyarrow>=14",
+  "soundfile",
+  "num2words",
+  "beautifulsoup4",
+  "lxml",
+]
+
+[project.optional-dependencies]
+rewrite = ["google-genai>=1.0"]
+
+[project.scripts]
+jw-audio-aligner = "jw_audio_aligner.cli:main"
+
+[tool.setuptools]
+packages = ["jw_audio_aligner"]
