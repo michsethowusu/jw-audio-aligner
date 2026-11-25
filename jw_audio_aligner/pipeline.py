@@ -15,9 +15,12 @@ All state lives under --data-dir; every stage is resumable.
 """
 from __future__ import annotations
 
+import hashlib
 import io
 import json
+import math
 import os
+import random
 import re
 import subprocess
 import threading
@@ -34,6 +37,11 @@ MAX_CLIP = 20.0      # hard ceiling (s)
 TARGET_CLIP = 15.0   # merge sentences up to this
 MIN_CLIP = 1.0
 PAD = 0.20
+SHORT_MIN_CLIP = 0.25
+SHORT_MAX_CLIP = 6.0
+SHORT_PAD = 0.08
+SHORT_MIX_PER_TYPE = 0.10
+SHORT_GRAM_LABELS = {1: "word", 2: "bigram", 3: "trigram", 4: "4gram"}
 FRAME = 0.02         # MMS frame stride (320 samples @ 16 kHz)
 DEFAULT_MIN_SCORE = 0.35  # calibrated: below this, clips are misaligned (ASR CER ~0.7 vs ~0.3 above)
 ALIGN_MODEL = "MahmoudAshraf/mms-300m-1130-forced-aligner"
@@ -559,14 +567,41 @@ def join_disp(parts: list[str]) -> str:
     return re.sub(r"\s*[—,;:]$", "", s).strip()
 
 
-def cmd_align(cfg: Config, pub: str, limit: int | None = None, rewritten: bool = False):
+def ngram_indices(words, times, n: int) -> list[list[int]]:
+    result = []
+    for i in range(max(0, len(words) - n + 1)):
+        idx = list(range(i, i + n))
+        if any(words[j]["wild"] for j in idx):
+            continue
+        if any(times[j][1] <= times[j][0] for j in idx):
+            continue
+        result.append(idx)
+    return result
+
+
+def rng_for_key(key: str) -> random.Random:
+    seed = int.from_bytes(hashlib.sha256(str(key).encode("utf-8")).digest()[:8], "big")
+    return random.Random(seed)
+
+
+def mix_count(total: int, mix: float, rng: random.Random | None = None) -> int:
+    exact = max(0.0, total * mix)
+    count = int(math.floor(exact))
+    fraction = exact - count
+    if fraction and (rng.random() < fraction if rng is not None else fraction >= 0.5):
+        count += 1
+    return min(total, count)
+
+
+def cmd_align(cfg: Config, pub: str, limit: int | None = None, rewritten: bool = False,
+              short_mix: float = SHORT_MIX_PER_TYPE, add_shorts: bool = True):
     import numpy as np
     import pyarrow as pa
     import pyarrow.parquet as pq
     import soundfile as sf
     units = [json.loads(line) for line in open(cfg.data_dir / f"units_{pub}.jsonl", encoding="utf-8")]
     RW = load_rewrites(cfg, pub) if rewritten else {}
-    if rewritten and limit:  # sample mode: only the docs that were rewritten
+    if rewritten and limit:
         rw_docs = {u["doc"] for u in units if u["unit_id"] in RW}
         units, limit, tag = [u for u in units if u["doc"] in rw_docs], None, "_rw_sample"
     else:
@@ -580,7 +615,8 @@ def cmd_align(cfg: Config, pub: str, limit: int | None = None, rewritten: bool =
     schema = pa.schema([("id", pa.string()), ("audio", pa.struct([("bytes", pa.binary()), ("path", pa.string())])),
                         ("text", pa.string()), ("original_text", pa.string()), ("duration", pa.float64()),
                         ("sample_rate", pa.int64()), ("source", pa.string()), ("split", pa.string()),
-                        ("doc", pa.string()), ("score", pa.float64()), ("min_word_score", pa.float64())])
+                        ("doc", pa.string()), ("score", pa.float64()), ("min_word_score", pa.float64()),
+                        ("gram", pa.string())])
     rows, writer, t0, src_sec = [], None, time.time(), 0.0
 
     def flush():
@@ -598,6 +634,7 @@ def cmd_align(cfg: Config, pub: str, limit: int | None = None, rewritten: bool =
             log(f"  decode fail {path}: {e}")
             continue
         total = len(w16) / 16000
+        unit_rows = []
         for u in by_audio[path]:
             s, e = max(0.0, u["start"]), min(total, u["end"])
             if e - s < 0.5:
@@ -605,7 +642,7 @@ def cmd_align(cfg: Config, pub: str, limit: int | None = None, rewritten: bool =
             src_sec += e - s
             is_rw = u["unit_id"] in RW
             utext = RW[u["unit_id"]] if is_rw else u["text"]
-            if pub != "nwt" and not is_rw:  # printed question/section numbers ("1.", "3-4.") aren't read aloud
+            if pub != "nwt" and not is_rw:
                 utext = re.sub(r"^\s*\d+(?:\s?[-–,]\s?\d+)*\.\s+", "", utext)
             words = tokenize(utext)
             if not words or all(w["wild"] for w in words):
@@ -613,24 +650,51 @@ def cmd_align(cfg: Config, pub: str, limit: int | None = None, rewritten: bool =
             times = al.align_unit(al.logprobs(w16[int(s * 16000):int(e * 16000)]), words)
             if not times:
                 continue
-            for ci, idx in enumerate(plan_clips(words, times)):
+
+            def make_row(idx, cid, gram, short=False):
                 prev_end = times[idx[0] - 1][1] if idx[0] > 0 else 0.0
                 next_start = times[idx[-1] + 1][0] if idx[-1] + 1 < len(words) else (e - s)
-                a = max(prev_end, times[idx[0]][0] - PAD, 0.0)
-                b = min(next_start, times[idx[-1]][1] + PAD, e - s)
-                if not (MIN_CLIP <= b - a <= MAX_CLIP + 2 * PAD):
-                    continue
+                pad = SHORT_PAD if short else PAD
+                a = max(prev_end, times[idx[0]][0] - pad, 0.0)
+                b = min(next_start, times[idx[-1]][1] + pad, e - s)
+                min_dur = SHORT_MIN_CLIP if short else MIN_CLIP
+                max_dur = SHORT_MAX_CLIP if short else MAX_CLIP + 2 * PAD
+                if not (min_dur <= b - a <= max_dur):
+                    return None
                 text = join_disp([words[i]["disp"] for i in idx])
-                if (is_rw and len(text.split()) < 2) or (not is_rw and pub != "nwt" and is_junk(text)):
-                    continue
+                if not text:
+                    return None
+                if not short and (is_rw and len(text.split()) < 2 or not is_rw and pub != "nwt" and is_junk(text)):
+                    return None
                 buf = io.BytesIO()
                 sf.write(buf, wn[int((s + a) * sr):int((s + b) * sr)], sr, format="WAV", subtype="PCM_16")
                 scores = [times[i][2] for i in idx]
-                cid = f"{u['unit_id']}_s{ci:02d}"
-                rows.append({"id": cid, "audio": {"bytes": buf.getvalue(), "path": f"{cid}.wav"},
-                             "text": text, "original_text": u["text"], "duration": round(b - a, 3),
-                             "sample_rate": sr, "source": source_label(pub), "split": u.get("split", "train"),
-                             "doc": u["doc"], "score": float(np.mean(scores)), "min_word_score": float(min(scores))})
+                return {"id": cid, "audio": {"bytes": buf.getvalue(), "path": f"{cid}.wav"},
+                        "text": text, "original_text": u["text"], "duration": round(b - a, 3),
+                        "sample_rate": sr, "source": source_label(pub), "split": u.get("split", "train"),
+                        "doc": u["doc"], "score": float(np.mean(scores)), "min_word_score": float(min(scores)),
+                        "gram": gram}
+
+            normal_start = len(unit_rows)
+            for ci, idx in enumerate(plan_clips(words, times)):
+                row = make_row(idx, f"{u['unit_id']}_s{ci:02d}", "normal")
+                if row:
+                    unit_rows.append(row)
+            normal_added = len(unit_rows) - normal_start
+            if add_shorts and short_mix > 0:
+                candidates = {}
+                for n, label in SHORT_GRAM_LABELS.items():
+                    candidates[n] = []
+                    for ci, idx in enumerate(ngram_indices(words, times, n)):
+                        row = make_row(idx, f"{u['unit_id']}_g{n}_{ci:04d}", label, short=True)
+                        if row:
+                            candidates[n].append(row)
+                rng = rng_for_key(u["unit_id"])
+                for n, label in SHORT_GRAM_LABELS.items():
+                    take = min(mix_count(normal_added, short_mix, rng), len(candidates[n]))
+                    if take:
+                        unit_rows.extend(rng.sample(candidates[n], take))
+        rows.extend(unit_rows)
         if len(rows) >= 500:
             flush()
         if (fi + 1) % 20 == 0 or fi + 1 == len(files):
@@ -699,12 +763,15 @@ def cmd_push(cfg: Config, repo: str, pubs: list[str], start_shard: int, delete_f
     feats = {"id": {"dtype": "string", "_type": "Value"}, "audio": {"_type": "Audio"},
              "text": {"dtype": "string", "_type": "Value"}, "original_text": {"dtype": "string", "_type": "Value"},
              "duration": {"dtype": "float64", "_type": "Value"}, "sample_rate": {"dtype": "int64", "_type": "Value"},
-             "source": {"dtype": "string", "_type": "Value"}, "split": {"dtype": "string", "_type": "Value"}}
+             "source": {"dtype": "string", "_type": "Value"}, "split": {"dtype": "string", "_type": "Value"},
+             "gram": {"dtype": "string", "_type": "Value"}}
     shards_dir = cfg.data_dir / "shards"
     shards_dir.mkdir(parents=True, exist_ok=True)
     ops, shard, tot_h, tot_n = [], start_shard, 0.0, 0
     for pub in pubs:
         t = pq.read_table(cfg.data_dir / f"clips_{pub}.parquet")
+        if "gram" not in t.column_names:
+            t = t.append_column("gram", pa.array(["normal"] * t.num_rows))
         meta = t.select(["text", "score"]).to_pandas()
         mask = meta.score >= min_score
         if grams:

@@ -6,6 +6,7 @@ import datetime
 from pathlib import Path
 
 from . import pipeline as P
+from . import shorts as S
 
 
 def main(argv=None):
@@ -36,6 +37,9 @@ def main(argv=None):
     a.add_argument("--pub", required=True)
     a.add_argument("--rewritten", action="store_true", help="use rewrite output where available")
     a.add_argument("--limit", type=int, help="only the first N audio files (or the rewritten sample)")
+    a.add_argument("--short-mix", type=float, default=P.SHORT_MIX_PER_TYPE,
+                   help="fraction of normal clips added per word/bigram/trigram/4-gram")
+    a.add_argument("--no-shorts", action="store_true", help="disable short n-gram mixing")
 
     r = sub.add_parser("report", help="yield / score / overlap statistics")
     r.add_argument("--pub", required=True)
@@ -55,6 +59,24 @@ def main(argv=None):
     p.add_argument("--private", action="store_true")
     p.add_argument("--dry", action="store_true")
 
+    s = sub.add_parser("hf-shorts", help="add mixed short n-gram clips to an existing HF speech-text dataset")
+    s.add_argument("--repo", required=True)
+    s.add_argument("--out", required=True)
+    s.add_argument("--ipa-repo", help="HF dataset with phoneme columns keyed by id")
+    s.add_argument("--ipa-lang", help="africa-g2p language code used for generated short-clip IPA")
+    s.add_argument("--mix", type=float, default=P.SHORT_MIX_PER_TYPE)
+    s.add_argument("--limit", type=int, default=0)
+    s.add_argument("--device", default="cuda:0")
+
+    q = sub.add_parser("push-parquet", help="shard and push an existing parquet to a HF dataset")
+    q.add_argument("--parquet", required=True)
+    q.add_argument("--repo", required=True)
+    q.add_argument("--rows", type=int, default=300)
+    q.add_argument("--min-score", type=float, default=0.0)
+    q.add_argument("--delete-from", type=int)
+    q.add_argument("--private", action="store_true")
+    q.add_argument("--dry", action="store_true")
+
     args = ap.parse_args(argv)
     cfg = P.Config(data_dir=Path(args.data_dir), lang=args.lang, wol_lang=args.wol_lang,
                    wol_rsconf=args.wol_rsconf, wol_lp=args.wol_lp, language_name=args.language_name,
@@ -66,12 +88,17 @@ def main(argv=None):
         cfg.rewrite_model = args.model
         P.cmd_rewrite(cfg, args.pub, args.workers, args.limit)
     elif args.cmd == "align":
-        P.cmd_align(cfg, args.pub, args.limit, args.rewritten)
+        P.cmd_align(cfg, args.pub, args.limit, args.rewritten, args.short_mix, not args.no_shorts)
     elif args.cmd == "report":
         P.cmd_report(cfg, args.pub, args.min_score, args.dedupe_against, args.dedupe_field)
     elif args.cmd == "push":
         P.cmd_push(cfg, args.repo, args.pubs.split(","), args.start_shard, args.delete_from, args.min_score,
                    args.rows, args.dedupe_against, args.dedupe_field, args.private, args.dry)
+    elif args.cmd == "hf-shorts":
+        S.add_hf_shorts(args.repo, Path(args.out), args.ipa_repo, args.ipa_lang, args.mix, args.limit, args.device)
+    elif args.cmd == "push-parquet":
+        S.push_parquet(Path(args.parquet), args.repo, args.rows, args.min_score,
+                       args.delete_from, args.private, args.dry)
 
 
 if __name__ == "__main__":
