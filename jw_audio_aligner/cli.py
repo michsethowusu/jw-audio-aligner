@@ -38,7 +38,7 @@ def main(argv=None):
     a.add_argument("--rewritten", action="store_true", help="use rewrite output where available")
     a.add_argument("--limit", type=int, help="only the first N audio files (or the rewritten sample)")
     a.add_argument("--short-mix", type=float, default=P.SHORT_MIX_PER_TYPE,
-                   help="fraction of normal clips added per word/bigram/trigram/4-gram")
+                   help="fraction of normal clips added per word/bigram/trigram")
     a.add_argument("--no-shorts", action="store_true", help="disable short n-gram mixing")
 
     r = sub.add_parser("report", help="yield / score / overlap statistics")
