@@ -279,6 +279,18 @@ def add_hf_shorts(repo: str, out: Path, ipa_repo: str | None = None, ipa_lang: s
                 candidates = P.ngram_indices(words, times, n)
                 if not candidates:
                     continue
+                end_candidates = [idx for idx in candidates if P.SENT_END.search(words[idx[-1]]["disp"])]
+                clean_end_candidates = [idx for idx in end_candidates
+                                        if not any("," in words[j]["disp"] for j in idx)]
+                if clean_end_candidates:
+                    candidates = clean_end_candidates
+                elif end_candidates:
+                    candidates = end_candidates
+                else:
+                    comma_free = [idx for idx in candidates
+                                  if not any("," in words[j]["disp"] for j in idx)]
+                    if comma_free:
+                        candidates = comma_free
                 idx = rng.choice(candidates)
                 row = make_short_row(
                     words, times, idx, f"{base['id']}_{label}", label,
