@@ -139,7 +139,7 @@ def ipa_converter(lang: str | None):
     return convert
 
 
-def ipa_recognizer(model_id: str, device: str):
+def ipa_recognizer(model_id: str, device: str, fallback=None):
     import torch
     from transformers import AutoModel
 
@@ -147,8 +147,11 @@ def ipa_recognizer(model_id: str, device: str):
 
     def convert(text: str, wav=None) -> dict[str, str]:
         if wav is None or len(wav) < 1600:
-            return blank_ipa()
-        speech = torch.as_tensor(wav, dtype=torch.float32)
+            return fallback(text) if fallback else blank_ipa()
+        samples = np.asarray(wav, dtype=np.float32)
+        if len(samples) < 8000:
+            samples = np.pad(samples, (0, 8000 - len(samples)))
+        speech = torch.as_tensor(samples, dtype=torch.float32)
         with torch.inference_mode():
             result = model.transcribe(speech, sampling_rate=16000)[0]
         raw = result.get("processed_transcript") or ""
@@ -156,6 +159,8 @@ def ipa_recognizer(model_id: str, device: str):
         phones = [p.strip() for p in slash_phones.split("/") if p.strip()]
         if not phones and raw:
             phones = list(raw)
+        if not raw and fallback:
+            return fallback(text)
         return {
             "phonemes": " ".join(phones),
             "phonemes_raw": raw,
@@ -246,7 +251,8 @@ def add_hf_shorts(repo: str, out: Path, ipa_repo: str | None = None, ipa_lang: s
     if limit:
         files = files[:limit]
     lookup = load_ipa_lookup(ipa_repo)
-    to_fields = ipa_recognizer(ipa_model, device) if ipa_model else ipa_converter(ipa_lang)
+    fallback = ipa_converter(ipa_lang) if ipa_lang else None
+    to_fields = ipa_recognizer(ipa_model, device, fallback) if ipa_model else fallback or ipa_converter(None)
     aligner = P.Aligner(device)
     writer = None
     rows = []

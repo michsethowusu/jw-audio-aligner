@@ -21,10 +21,15 @@ dependencies = [
   "num2words",
   "beautifulsoup4",
   "lxml",
+  "typeguard",
+  "pyyaml",
+  "safetensors",
+  "accelerate",
 ]
 
 [project.optional-dependencies]
 rewrite = ["google-genai>=1.0"]
+ipa = ["africa-g2p[english]==0.3.5"]
 
 [project.scripts]
 jw-audio-aligner = "jw_audio_aligner.cli:main"
