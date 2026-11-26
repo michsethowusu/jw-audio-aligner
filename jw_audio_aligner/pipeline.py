@@ -789,6 +789,7 @@ def cmd_push(cfg: Config, repo: str, pubs: list[str], start_shard: int, delete_f
             ops.append(CommitOperationAdd(path_in_repo=f"data/{p.name}", path_or_fileobj=str(p)))
             shard += 1
     if delete_from is not None and not dry:
+        api.create_repo(repo, repo_type="dataset", private=private, exist_ok=True)
         new = {o.path_in_repo for o in ops}
         for f in api.list_repo_files(repo, repo_type="dataset"):
             m = re.search(r"^data/train-(\d+)\.parquet$", f)
