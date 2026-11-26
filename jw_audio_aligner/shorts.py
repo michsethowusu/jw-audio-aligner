@@ -270,7 +270,7 @@ def add_hf_shorts(repo: str, out: Path, ipa_repo: str | None = None, ipa_lang: s
             if not words or all(word["wild"] for word in words):
                 continue
             times = aligner.align_unit(aligner.logprobs(wav16), words)
-            if len(times) != len(words):
+            if times is None or len(times) != len(words) or any(t[0] is None or t[1] is None for t in times):
                 continue
             rng = P.rng_for_key(base["id"])
             for n, label in P.SHORT_GRAM_LABELS.items():
