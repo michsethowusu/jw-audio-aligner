@@ -63,7 +63,8 @@ def main(argv=None):
     s.add_argument("--repo", required=True)
     s.add_argument("--out", required=True)
     s.add_argument("--ipa-repo", help="HF dataset with phoneme columns keyed by id")
-    s.add_argument("--ipa-lang", help="africa-g2p language code used for generated short-clip IPA")
+    s.add_argument("--ipa-lang", help="africa-g2p fallback language code")
+    s.add_argument("--ipa-model", help="audio-to-IPA model, e.g. changelinglab/PhoneticXeus")
     s.add_argument("--mix", type=float, default=P.SHORT_MIX_PER_TYPE)
     s.add_argument("--limit", type=int, default=0)
     s.add_argument("--device", default="cuda:0")
@@ -95,7 +96,8 @@ def main(argv=None):
         P.cmd_push(cfg, args.repo, args.pubs.split(","), args.start_shard, args.delete_from, args.min_score,
                    args.rows, args.dedupe_against, args.dedupe_field, args.private, args.dry)
     elif args.cmd == "hf-shorts":
-        S.add_hf_shorts(args.repo, Path(args.out), args.ipa_repo, args.ipa_lang, args.mix, args.limit, args.device)
+        S.add_hf_shorts(args.repo, Path(args.out), ipa_repo=args.ipa_repo, ipa_lang=args.ipa_lang,
+                        mix=args.mix, limit=args.limit, device=args.device, ipa_model=args.ipa_model)
     elif args.cmd == "push-parquet":
         S.push_parquet(Path(args.parquet), args.repo, args.rows, args.min_score,
                        args.delete_from, args.private, args.dry)

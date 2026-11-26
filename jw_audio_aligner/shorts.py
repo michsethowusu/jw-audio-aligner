@@ -1,3 +1,4 @@
+import difflib
 import io
 import json
 import re
@@ -13,9 +14,73 @@ from huggingface_hub import CommitOperationAdd, CommitOperationDelete, HfApi, hf
 
 from . import pipeline as P
 
+MAPPING = {
+    "t": "t", "i": "e", "m": "m", "s": "s", "k": "c", "ɹ": "r", "ɪ": "i",
+    "p": "p", "ʃ": "s", "ɜ": "e", "l": "l", "ə": "o", "v": "v", "z": "s",
+    "ɔ": "a", "θ": "t", "ŋ": "n", "h": "h", "o": "o", "ʊ": "u", "æ": "a",
+    "ɛ": "e", "ʌ": "u", "a": "a", "b": "b", "d": "d", "f": "f", "g": "g",
+    "j": "y", "w": "w", "r": "r", "n": "n", "e": "e", "u": "u",
+}
+
 
 def log(*args):
     print(time.strftime("%H:%M:%S"), *args, flush=True)
+
+
+def blank_ipa():
+    return {"phonemes": "", "phonemes_raw": "", "phonemes_punctuated": ""}
+
+
+def project_transcript_punctuation(text, phones):
+    if not phones:
+        return ""
+    if not text.strip():
+        return " ".join(phones)
+    phone_chars = "".join(MAPPING.get(p[0], p[0]) for p in phones)
+    words = text.split()
+    clean_words = []
+    word_end_punc = []
+    for w in words:
+        punc = ""
+        while w and w[-1] in ".!?,;:\":'":
+            if w[-1] in ".!?,;:":
+                punc = w[-1] + punc
+            w = w[:-1]
+        clean_words.append(w.lower())
+        word_end_punc.append(punc)
+    word_ends = []
+    acc = 0
+    for w in clean_words:
+        acc += len(w)
+        word_ends.append(acc)
+    text_chars = "".join(clean_words)
+    blocks = difflib.SequenceMatcher(None, text_chars, phone_chars).get_matching_blocks()
+    text_to_phone = {}
+    for block in blocks:
+        for offset in range(block.size):
+            text_to_phone[block.a + offset] = block.b + offset
+    last_p = 0
+    for t_idx in range(len(text_chars)):
+        if t_idx in text_to_phone:
+            last_p = text_to_phone[t_idx]
+        else:
+            text_to_phone[t_idx] = last_p
+    phone_punc = {i: "" for i in range(len(phones))}
+    for w_idx, t_end in enumerate(word_ends):
+        punc = word_end_punc[w_idx]
+        if punc:
+            p_idx = min(text_to_phone.get(t_end - 1, len(phones) - 1), len(phones) - 1)
+            phone_punc[p_idx] = punc
+    if word_end_punc and word_end_punc[-1]:
+        phone_punc[len(phones) - 1] = word_end_punc[-1]
+    else:
+        phone_punc[len(phones) - 1] = ""
+    result = []
+    for i, phone in enumerate(phones):
+        result.append(phone)
+        if phone_punc[i]:
+            result.append(phone_punc[i])
+    return " ".join(result)
 
 
 def decode_audio_bytes(data: bytes):
@@ -31,8 +96,8 @@ def decode_audio_bytes(data: bytes):
     )
     if proc.returncode != 0:
         raise RuntimeError("ffmpeg decode failed")
-    w16 = np.frombuffer(proc.stdout, dtype=np.float32)
-    return native, native_sr, w16
+    wav16 = np.frombuffer(proc.stdout, dtype=np.float32)
+    return native, native_sr, wav16
 
 
 def parquet_files(repo: str) -> list[str]:
@@ -40,39 +105,68 @@ def parquet_files(repo: str) -> list[str]:
     return sorted(f for f in files if f.startswith("data/") and f.endswith(".parquet"))
 
 
-def load_ipa_lookup(repo: str | None) -> dict[str, str]:
+def load_ipa_lookup(repo: str | None) -> dict[str, dict[str, str]]:
     if not repo:
         return {}
     lookup = {}
+    columns = ["id", "phonemes", "phonemes_raw", "phonemes_punctuated"]
     for name in parquet_files(repo):
         path = hf_hub_download(repo, name, repo_type="dataset")
-        table = pq.read_table(path, columns=["id", "phonemes_raw", "phonemes"])
+        available = pq.ParquetFile(path).schema_arrow.names
+        table = pq.read_table(path, columns=[c for c in columns if c in available])
         for row in table.to_pylist():
-            ipa = row.get("phonemes_raw") or row.get("phonemes") or ""
-            if ipa:
-                lookup[row["id"]] = ipa
+            fields = {key: row.get(key) or "" for key in columns if key != "id"}
+            if any(fields.values()):
+                lookup[row["id"]] = fields
     return lookup
 
 
 def ipa_converter(lang: str | None):
     if not lang:
-        return lambda text: ""
+        return lambda text, wav=None: blank_ipa()
     import africa_g2p
     cache = {}
 
-    def convert(text: str) -> str:
+    def convert(text: str, wav=None) -> dict[str, str]:
         if text not in cache:
             try:
                 cache[text] = africa_g2p.g2p(text, lang=lang, output="ipa")
             except Exception:
                 cache[text] = ""
-        return cache[text]
+        raw = cache[text]
+        return {"phonemes": raw, "phonemes_raw": raw, "phonemes_punctuated": raw}
 
     return convert
 
 
-def make_short_row(words, times, idx, cid, gram, native, native_sr, original_text, source, split, to_ipa,
-                   clip_duration):
+def ipa_recognizer(model_id: str, device: str):
+    import torch
+    from transformers import AutoModel
+
+    model = AutoModel.from_pretrained(model_id, trust_remote_code=True).to(device).eval()
+
+    def convert(text: str, wav=None) -> dict[str, str]:
+        if wav is None or len(wav) < 1600:
+            return blank_ipa()
+        speech = torch.as_tensor(wav, dtype=torch.float32)
+        with torch.inference_mode():
+            result = model.transcribe(speech, sampling_rate=16000)[0]
+        raw = result.get("processed_transcript") or ""
+        slash_phones = result.get("predicted_transcript") or ""
+        phones = [p.strip() for p in slash_phones.split("/") if p.strip()]
+        if not phones and raw:
+            phones = list(raw)
+        return {
+            "phonemes": " ".join(phones),
+            "phonemes_raw": raw,
+            "phonemes_punctuated": project_transcript_punctuation(text, phones),
+        }
+
+    return convert
+
+
+def make_short_row(words, times, idx, cid, gram, native, native_sr, original_text, source, split, to_fields,
+                   clip_duration, wav16):
     prev_end = times[idx[0] - 1][1] if idx[0] > 0 else 0.0
     next_start = times[idx[-1] + 1][0] if idx[-1] + 1 < len(words) else clip_duration
     a = max(prev_end, times[idx[0]][0] - P.SHORT_PAD, 0.0)
@@ -85,6 +179,7 @@ def make_short_row(words, times, idx, cid, gram, native, native_sr, original_tex
     buf = io.BytesIO()
     sf.write(buf, native[int(a * native_sr):int(b * native_sr)], native_sr, format="WAV", subtype="PCM_16")
     scores = [times[i][2] for i in idx]
+    fields = to_fields(text, wav=wav16[int(a * 16000):int(b * 16000)])
     return {
         "id": cid,
         "audio": {"bytes": buf.getvalue(), "path": f"{cid}.wav"},
@@ -97,32 +192,39 @@ def make_short_row(words, times, idx, cid, gram, native, native_sr, original_tex
         "score": float(np.mean(scores)),
         "min_word_score": float(min(scores)),
         "gram": gram,
-        "ipa": to_ipa(text),
+        **fields,
     }
 
 
-def normalize_row(row: dict, lookup: dict[str, str], to_ipa) -> dict:
-    native, native_sr, _ = decode_audio_bytes(row["audio"]["bytes"])
+def normalize_row(row: dict, lookup: dict[str, dict[str, str]], to_fields, wav16) -> dict:
     text = row.get("text") or ""
-    ipa = row.get("ipa") or row.get("phonemes_raw") or lookup.get(row["id"]) or to_ipa(text)
+    cached = lookup.get(row["id"], {})
+    fields = {
+        "phonemes": row.get("phonemes") or cached.get("phonemes") or "",
+        "phonemes_raw": row.get("phonemes_raw") or row.get("ipa") or cached.get("phonemes_raw") or "",
+        "phonemes_punctuated": row.get("phonemes_punctuated") or cached.get("phonemes_punctuated") or "",
+    }
+    if not fields["phonemes_raw"]:
+        fields = to_fields(text, wav=wav16)
     return {
         "id": row["id"],
         "audio": row["audio"],
         "text": text,
         "original_text": row.get("original_text") or text,
-        "duration": float(row.get("duration") or len(native) / native_sr),
-        "sample_rate": int(row.get("sample_rate") or native_sr),
+        "duration": float(row.get("duration") or len(wav16) / 16000),
+        "sample_rate": int(row.get("sample_rate") or 16000),
         "source": row.get("source") or "speech_text",
         "split": row.get("split") or "train",
         "score": float(row.get("score") or 1.0),
         "min_word_score": float(row.get("min_word_score") or 1.0),
         "gram": row.get("gram") or "normal",
-        "ipa": ipa,
+        **fields,
     }
 
 
 def add_hf_shorts(repo: str, out: Path, ipa_repo: str | None = None, ipa_lang: str | None = None,
-                  mix: float = P.SHORT_MIX_PER_TYPE, limit: int = 0, device: str = "cuda:0"):
+                  mix: float = P.SHORT_MIX_PER_TYPE, limit: int = 0, device: str = "cuda:0",
+                  ipa_model: str | None = None):
     out.parent.mkdir(parents=True, exist_ok=True)
     schema = pa.schema([
         ("id", pa.string()),
@@ -136,14 +238,15 @@ def add_hf_shorts(repo: str, out: Path, ipa_repo: str | None = None, ipa_lang: s
         ("score", pa.float64()),
         ("min_word_score", pa.float64()),
         ("gram", pa.string()),
-        ("ipa", pa.string()),
+        ("phonemes", pa.string()),
+        ("phonemes_raw", pa.string()),
+        ("phonemes_punctuated", pa.string()),
     ])
-    api = HfApi()
     files = parquet_files(repo)
     if limit:
         files = files[:limit]
     lookup = load_ipa_lookup(ipa_repo)
-    to_ipa = ipa_converter(ipa_lang)
+    to_fields = ipa_recognizer(ipa_model, device) if ipa_model else ipa_converter(ipa_lang)
     aligner = P.Aligner(device)
     writer = None
     rows = []
@@ -153,14 +256,14 @@ def add_hf_shorts(repo: str, out: Path, ipa_repo: str | None = None, ipa_lang: s
         path = hf_hub_download(repo, name, repo_type="dataset")
         table = pq.read_table(path)
         for source_row in table.to_pylist():
-            base = normalize_row(source_row, lookup, to_ipa)
+            native, native_sr, wav16 = decode_audio_bytes(source_row["audio"]["bytes"])
+            base = normalize_row(source_row, lookup, to_fields, wav16)
             rows.append(base)
             counts[base["gram"]] = counts.get(base["gram"], 0) + 1
-            native, native_sr, w16 = decode_audio_bytes(source_row["audio"]["bytes"])
             words = P.tokenize(base["text"])
             if not words or all(word["wild"] for word in words):
                 continue
-            times = aligner.align_unit(aligner.logprobs(w16), words)
+            times = aligner.align_unit(aligner.logprobs(wav16), words)
             if len(times) != len(words):
                 continue
             rng = P.rng_for_key(base["id"])
@@ -173,8 +276,8 @@ def add_hf_shorts(repo: str, out: Path, ipa_repo: str | None = None, ipa_lang: s
                 idx = rng.choice(candidates)
                 row = make_short_row(
                     words, times, idx, f"{base['id']}_{label}", label,
-                    native, native_sr, base["original_text"], base["source"], base["split"], to_ipa,
-                    len(w16) / 16000,
+                    native, native_sr, base["original_text"], base["source"], base["split"], to_fields,
+                    len(wav16) / 16000, wav16,
                 )
                 if row:
                     rows.append(row)
