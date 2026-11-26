@@ -691,9 +691,20 @@ def cmd_align(cfg: Config, pub: str, limit: int | None = None, rewritten: bool =
                             candidates[n].append(row)
                 rng = rng_for_key(u["unit_id"])
                 for n, label in SHORT_GRAM_LABELS.items():
-                    take = min(mix_count(normal_added, short_mix, rng), len(candidates[n]))
+                    pool = candidates[n]
+                    end_pool = [row for row in pool if SENT_END.search(row["text"])]
+                    clean_end_pool = [row for row in end_pool if "," not in row["text"]]
+                    if clean_end_pool:
+                        pool = clean_end_pool
+                    elif end_pool:
+                        pool = end_pool
+                    else:
+                        comma_free = [row for row in pool if "," not in row["text"]]
+                        if comma_free:
+                            pool = comma_free
+                    take = min(mix_count(normal_added, short_mix, rng), len(pool))
                     if take:
-                        unit_rows.extend(rng.sample(candidates[n], take))
+                        unit_rows.extend(rng.sample(pool, take))
         rows.extend(unit_rows)
         if len(rows) >= 500:
             flush()
