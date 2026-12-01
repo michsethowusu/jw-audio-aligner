@@ -68,7 +68,7 @@ class Config:
     language_name: str = "Liberian English"
     dialect_examples: str = "dem, wetin, na, dey"  # shown to the rewriter as words to preserve
     device: str = "cuda:0"
-    rewrite_model: str = "gemini-2.5-flash"
+    rewrite_model: str = "models/gemini-3.5-transcribe-live"  # Gemini Live ASR model
 
     @property
     def wol_doc(self) -> str:
@@ -90,11 +90,18 @@ def source_label(pub: str) -> str:
 # --------------------------------------------------------------------------- HTTP
 def http_get(url: str, tries: int = 5, binary: bool = False):
     import urllib.request
+    import urllib.error
     for i in range(tries):
         try:
             with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=60) as r:
                 data = r.read()
             return data if binary else data.decode("utf-8")
+        except urllib.error.HTTPError as e:
+            if 400 <= e.code < 500 and e.code != 429:
+                raise  # 4xx (bad language params, missing resource): no retry
+            if i == tries - 1:
+                raise
+            time.sleep(2 * (i + 1))
         except Exception:  # noqa: BLE001
             if i == tries - 1:
                 raise
@@ -273,19 +280,34 @@ def harvest_bible(cfg: Config) -> list[dict]:
                 continue
             cid = f"nwt_{b}_{abbr}_{ch:03d}"
             audio = cfg.data_dir / "nwt" / "audio" / f"{cid}.mp3"
+            if audio.exists():  # resumable: audio already downloaded
+                text = ""
+                try:
+                    text = wol_bible_chapter(cfg, b, ch)
+                except Exception:  # noqa: BLE001
+                    pass  # printed text unavailable: ASR rewrite will transcribe the audio
+                verses = split_verses(text, [m["verseNumber"] for m in vm]) if text else {}
+                for m in vm:
+                    v = m["verseNumber"]
+                    s = ts(m["startTime"])
+                    units.append({"unit_id": f"{cid}_v{v:03d}", "pub": "nwt", "doc": cid, "audio_file": str(audio),
+                                  "start": s, "end": s + ts(m["duration"]), "text": verses.get(v, "")})
+                continue
             try:
                 download(f["file"]["url"], audio)
-                text = wol_bible_chapter(cfg, b, ch)
+                try:
+                    text = wol_bible_chapter(cfg, b, ch)
+                except Exception:  # noqa: BLE001
+                    text = ""  # ASR rewrite will transcribe the audio
+                verses = split_verses(text, [m["verseNumber"] for m in vm]) if text else {}
+                for m in vm:
+                    v = m["verseNumber"]
+                    s = ts(m["startTime"])
+                    units.append({"unit_id": f"{cid}_v{v:03d}", "pub": "nwt", "doc": cid, "audio_file": str(audio),
+                                  "start": s, "end": s + ts(m["duration"]), "text": verses.get(v, "")})
             except Exception as e:  # noqa: BLE001
                 log(f"    [skip] {cid}: {e}")
                 continue
-            verses = split_verses(text, [m["verseNumber"] for m in vm])
-            for m in vm:
-                v = m["verseNumber"]
-                if verses.get(v):
-                    s = ts(m["startTime"])
-                    units.append({"unit_id": f"{cid}_v{v:03d}", "pub": "nwt", "doc": cid, "audio_file": str(audio),
-                                  "start": s, "end": s + ts(m["duration"]), "text": verses[v]})
         if files:
             log(f"  book {b} ({abbr}): {len(files)} chapters; units so far {len(units)}")
     return units
@@ -374,12 +396,22 @@ def load_rewrites(cfg: Config, pub: str) -> dict:
 
 
 def cmd_rewrite(cfg: Config, pub: str, workers: int, limit: int | None, max_sec: float = 900):
+    """Rewrite printed text -> spoken text using the Gemini Live ASR model.
+
+    Streams each unit's audio over a Live session (gemini-3.5-transcribe-live)
+    and collects the input transcription: what was actually spoken. The unit's
+    printed words are passed as custom_vocabulary so the ASR recognises unusual
+    proper nouns and dialect words. Multiple keys in GEMINI_API_KEYS
+    (comma-separated) rotate round-robin across workers.
+    """
+    import asyncio
     from google import genai
     from google.genai import types
-    key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
-    if not key:
-        raise SystemExit("Set GEMINI_API_KEY to use `rewrite`.")
-    client = genai.Client(api_key=key, http_options=types.HttpOptions(timeout=180_000))
+
+    keys = [k.strip() for k in (os.environ.get("GEMINI_API_KEYS") or os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or "").split(",") if k.strip()]
+    if not keys:
+        raise SystemExit("Set GEMINI_API_KEY or GEMINI_API_KEYS to use `rewrite`.")
+    clients = [genai.Client(api_key=k, http_options=types.HttpOptions(api_version="v1alpha")) for k in keys]
     prompt = rewrite_prompt(cfg)
     units = [json.loads(line) for line in open(cfg.data_dir / f"units_{pub}.jsonl", encoding="utf-8")]
     done = set(load_rewrites(cfg, pub))
@@ -392,44 +424,96 @@ def cmd_rewrite(cfg: Config, pub: str, workers: int, limit: int | None, max_sec:
                     break
                 keep.append(u["doc"])
         todo = [u for u in todo if u["doc"] in keep]
-    log(f"rewrite {pub}: {len(todo)} units to do ({len(done)} cached), "
-        f"{sum(u['end']-u['start'] for u in todo)/3600:.2f} h")
+    log(f"rewrite(live-asr) {pub}: {len(todo)} units to do ({len(done)} cached), "
+        f"{sum(u['end']-u['start'] for u in todo)/3600:.2f} h | model={cfg.rewrite_model} keys={len(keys)} workers={workers}")
     lock = threading.Lock()
     fh = open(cfg.data_dir / f"rewrite_{pub}.jsonl", "a", encoding="utf-8")
 
-    def one(u):
-        audio = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-ss", f"{max(0, u['start']):.3f}",
-                                "-t", f"{u['end'] - u['start']:.3f}", "-i", u["audio_file"], "-ac", "1",
-                                "-ar", "16000", "-f", "flac", "-"], capture_output=True).stdout
-        for attempt in range(5):
-            try:
-                resp = client.models.generate_content(
-                    model=cfg.rewrite_model,
-                    contents=[types.Part.from_bytes(data=audio, mime_type="audio/flac"),
-                              f"Reference text:\n{u['text']}\n\nProvide the exact spoken text with all numbers "
-                              f"converted to words for TTS alignment:"],
-                    config=types.GenerateContentConfig(system_instruction=prompt, temperature=0.0))
-                t = (resp.text or "").strip().replace("\n", " ")
-                t = re.sub(r"([.?!,;:])([A-Za-z])", r"\1 \2", t)
-                return u["unit_id"], re.sub(r"\s+", " ", t).strip()
-            except Exception:  # noqa: BLE001
-                time.sleep(2.0 * (attempt + 1))
-        return u["unit_id"], ""
+    def get_pcm(u) -> tuple[bytes, int]:
+        raw = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-ss", f"{max(0, u['start']):.3f}",
+                              "-t", f"{u['end'] - u['start']:.3f}", "-i", u["audio_file"], "-ac", "1",
+                              "-ar", "16000", "-f", "s16le", "-"], capture_output=True).stdout
+        return raw, 16000
 
-    t0, n = time.time(), 0
-    with ThreadPoolExecutor(workers) as ex:
-        for fut in as_completed([ex.submit(one, u) for u in todo]):
-            uid, txt = fut.result()
-            with lock:
-                fh.write(json.dumps({"unit_id": uid, "text": txt}, ensure_ascii=False) + "\n")
-                fh.flush()
-            n += 1
-            if n % 200 == 0 or n == len(todo):
-                log(f"  [{n}/{len(todo)}] rewritten | {(time.time()-t0)/60:.1f} min")
+    async def rewrite_one(client, u) -> tuple[str, str]:
+        pcm, rate = await asyncio.to_thread(get_pcm, u)
+        vocab = list(dict.fromkeys(w.strip(".,!?;:()[]\"'").lower() for w in u["text"].split() if w.strip()))[:200]
+        connect_config = types.LiveConnectConfig(
+            response_modalities=[types.Modality.TEXT],
+            system_instruction=types.Content(role="user", parts=[types.Part(text=prompt)]),
+            input_audio_transcription=types.AudioTranscriptionConfig(
+                custom_vocabulary=vocab,
+                mode=types.AudioTranscriptionConfigMode.VERBATIM,
+            ),
+        )
+        async with client.aio.live.connect(model=cfg.rewrite_model, config=connect_config) as session:
+            chunk_size = int(rate * 2 * 0.1)
+            audio_done = asyncio.Event()
+
+            async def send_audio():
+                for i in range(0, len(pcm), chunk_size):
+                    await session.send_realtime_input(
+                        audio=types.Blob(data=pcm[i:i+chunk_size], mime_type=f"audio/pcm;rate={rate}"))
+                    await asyncio.sleep(0.005)
+                await session.send_realtime_input(audio_stream_end=True)
+                audio_done.set()
+
+            parts: list[str] = []
+
+            async def listen():
+                async for msg in session.receive():
+                    sc = msg.server_content
+                    if not sc:
+                        continue
+                    if sc.input_transcription and sc.input_transcription.text:
+                        parts.append(sc.input_transcription.text)
+                    if audio_done.is_set() and (sc.generation_complete or sc.turn_complete):
+                        break
+
+            sender = asyncio.create_task(send_audio())
+            listener = asyncio.create_task(listen())
+            try:
+                dur = len(pcm) / (rate * 2)
+                await asyncio.wait_for(asyncio.gather(sender, listener), timeout=max(60, dur * 3 + 30))
+            except asyncio.TimeoutError:
+                sender.cancel()
+                listener.cancel()
+            return u["unit_id"], " ".join(parts).strip()
+
+    async def run_all():
+        sem = asyncio.Semaphore(workers)
+        async def worker(idx, u):
+            async with sem:
+                for attempt in range(5):
+                    try:
+                        client = clients[(idx + attempt) % len(clients)]
+                        uid, txt = await rewrite_one(client, u)
+                        txt = txt.replace("\n", " ")
+                        txt = re.sub(r"([.?!,;:])([A-Za-z])", r"\1 \2", txt)
+                        txt = re.sub(r"\s+", " ", txt).strip()
+                        with lock:
+                            fh.write(json.dumps({"unit_id": uid, "text": txt}, ensure_ascii=False) + "\n")
+                            fh.flush()
+                        return
+                    except Exception as e:
+                        log(f"  retry {attempt+1}/5 for {u['unit_id']}: {e}")
+                        await asyncio.sleep(10.0 * (attempt + 1))
+                with lock:
+                    fh.write(json.dumps({"unit_id": u["unit_id"], "text": ""}, ensure_ascii=False) + "\n")
+                    fh.flush()
+        t0 = time.time()
+        tasks = [asyncio.create_task(worker(i, u)) for i, u in enumerate(todo)]
+        done_count = 0
+        for t in asyncio.as_completed(tasks):
+            await t
+            done_count += 1
+            if done_count % 200 == 0 or done_count == len(todo):
+                log(f"  [{done_count}/{len(todo)}] rewritten | {(time.time()-t0)/60:.1f} min")
+
+    asyncio.run(run_all())
     fh.close()
 
 
-# --------------------------------------------------------------------------- align
 def decode(path: str, sr: int | None):
     import numpy as np
     args = ["ffmpeg", "-nostdin", "-v", "error", "-i", path, "-ac", "1"] + (["-ar", str(sr)] if sr else [])

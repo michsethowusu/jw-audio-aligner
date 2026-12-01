@@ -27,11 +27,11 @@ def main(argv=None):
     h.add_argument("--years", default=f"2015-{datetime.date.today().year}",
                    help="issue range for periodicals (w, mwb, ...), e.g. 2020-2026")
 
-    w = sub.add_parser("rewrite", help="Gemini: printed text + audio -> spoken text (needs GEMINI_API_KEY)")
+    w = sub.add_parser("rewrite", help="Gemini Live: printed text + audio -> spoken text (needs GEMINI_API_KEY/GEMINI_API_KEYS)")
     w.add_argument("--pub", required=True)
     w.add_argument("--workers", type=int, default=15)
     w.add_argument("--limit", type=int, help="only ~N units (whole documents), for a trial")
-    w.add_argument("--model", default="gemini-2.5-flash")
+    w.add_argument("--model", default="models/gemini-3.5-transcribe-live", help="Gemini Live ASR model for rewrite")
 
     a = sub.add_parser("align", help="CTC forced alignment per unit -> clips_<pub>.parquet")
     a.add_argument("--pub", required=True)
